@@ -30,7 +30,7 @@ class Prefs(ctx: Context) {
 
     /** Waktu analisis per posisi dalam milidetik. */
     var thinkMs: Long
-        get() = sp.getLong("think", 1500L)
+        get() = sp.getLong("think", 2000L)
         set(v) { sp.edit().putLong("think", v).apply() }
 
     val hasBoard: Boolean

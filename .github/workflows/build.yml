@@ -10,6 +10,10 @@ on:
 permissions:
   contents: write
 
+env:
+  STOCKFISH_TAG: sf_19
+  NDK_VERSION: 27.2.12479018
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -21,14 +25,39 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Uji mesin catur (perft + taktik)
+      - name: Uji mesin Java (perft + taktik)
         run: |
           mkdir -p /tmp/chess-out
-          javac -d /tmp/chess-out app/src/main/java/com/catur/overlay/chess/*.java tests/PerftTest.java
+          javac -d /tmp/chess-out app/src/main/java/com/catur/overlay/chess/*.java tests/*.java
           java -cp /tmp/chess-out PerftTest
 
-      - name: Terima lisensi Android SDK (SDK sudah terpasang di runner)
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+      - name: Ambil sumber Stockfish
+        run: git clone --depth 1 --branch "$STOCKFISH_TAG" https://github.com/official-stockfish/Stockfish.git /tmp/sf
+
+      - name: Build Stockfish native (x86-64) dan uji pembungkus UCI
+        run: |
+          cd /tmp/sf/src
+          make -j4 build ARCH=x86-64
+          cp stockfish /tmp/stockfish-x86
+          java -cp /tmp/chess-out UciTest /tmp/stockfish-x86
+          make clean
+
+      - name: Terima lisensi dan pasang NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
+
+      - name: Build Stockfish untuk Android (arm64)
+        run: |
+          export NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          export PATH="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          cd /tmp/sf/src
+          make -j4 build ARCH=armv8 COMP=ndk
+          llvm-strip stockfish
+          file stockfish
+          ls -la stockfish
+          mkdir -p "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
+          cp stockfish "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libstockfish.so"
 
       - uses: gradle/actions/setup-gradle@v4
         with:
@@ -39,6 +68,9 @@ jobs:
 
       - name: Siapkan file APK
         run: cp app/build/outputs/apk/debug/app-debug.apk catur-overlay.apk
+
+      - name: Pastikan Stockfish ada di dalam APK
+        run: unzip -l catur-overlay.apk | grep libstockfish
 
       - uses: actions/upload-artifact@v4
         with:

@@ -33,6 +33,7 @@ class MainActivity : Activity() {
     private lateinit var tvStatus: TextView
     private lateinit var etFen: EditText
     private var fromOverlay = false
+    private var pendingRecord = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -54,6 +55,7 @@ class MainActivity : Activity() {
     private fun handleIntent(i: Intent?) {
         if (i != null && i.getBooleanExtra("request_projection", false)) {
             fromOverlay = i.getBooleanExtra("from_overlay", false)
+            pendingRecord = i.getBooleanExtra("start_record", false)
             i.removeExtra("request_projection")
             requestProjection()
         }
@@ -97,8 +99,8 @@ class MainActivity : Activity() {
         root.addView(text("♞ Catur Overlay", 28f, "#FFC107"))
         root.addView(
             text(
-                "Asisten catur melayang: merekam langkah, menampilkan langkah terbaik, " +
-                    "dan menjelaskan posisi (fase, pembukaan, ancaman, struktur, saran).", 14f, "#CFD8DC"
+                "Asisten catur melayang bertenaga Stockfish: menampilkan langkah terbaik, " +
+                    "menjelaskan posisi, dan merekam layar menjadi video.", 14f, "#CFD8DC"
             )
         )
         tvStatus = text("", 13f, "#69F0AE")
@@ -107,9 +109,10 @@ class MainActivity : Activity() {
         root.addView(button("1. Izinkan tampil di atas aplikasi lain") { requestOverlayPermission() })
         root.addView(button("2. Mulai overlay") { startOverlay() })
         root.addView(text(
-            "Setelah overlay tampil: buka aplikasi catur Anda, ketuk ikon ♞ kuning, tekan " +
-                "\"Kalibrasi\" lalu seret kotak mengikuti papan. Tekan \"Auto ▶\" untuk merekam langkah " +
-                "otomatis dari layar (posisi awal harus sama dengan posisi aplikasi).", 12f, "#90A4AE"
+            "Setelah overlay tampil: buka aplikasi catur Anda, ketuk ikon ♞ kuning. " +
+                "\"Rekam ●\" merekam layar ke video (tersimpan di galeri, folder Movies/CaturOverlay). " +
+                "Untuk saran langkah otomatis: \"Kalibrasi\" (seret kotak mengikuti papan) lalu \"Auto ▶\" " +
+                "(posisi awal harus sama dengan posisi di aplikasi).", 12f, "#90A4AE"
         ))
 
         root.addView(text("Atur posisi dari FEN (bila partai sudah berjalan):", 13f, "#CFD8DC"))
@@ -122,7 +125,6 @@ class MainActivity : Activity() {
         root.addView(etFen)
         root.addView(button("Terapkan FEN ke overlay") { applyFen() })
 
-        root.addView(button("Bagikan PGN terakhir") { sharePgn() })
         root.addView(button("Hentikan overlay") {
             val i = Intent(this, OverlayService::class.java)
             i.action = OverlayService.ACTION_STOP
@@ -198,22 +200,6 @@ class MainActivity : Activity() {
         startForegroundService(i)
     }
 
-    private fun sharePgn() {
-        val dir = File(getExternalFilesDir(null), "games")
-        val files = dir.listFiles()
-        if (files == null || files.isEmpty()) {
-            toast("Belum ada partai tersimpan")
-            return
-        }
-        var latest = files[0]
-        for (f in files) if (f.lastModified() > latest.lastModified()) latest = f
-        val send = Intent(Intent.ACTION_SEND)
-        send.type = "text/plain"
-        send.putExtra(Intent.EXTRA_SUBJECT, latest.name)
-        send.putExtra(Intent.EXTRA_TEXT, latest.readText())
-        startActivity(Intent.createChooser(send, "Bagikan PGN"))
-    }
-
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
@@ -223,6 +209,8 @@ class MainActivity : Activity() {
                 i.action = OverlayService.ACTION_PROJECTION
                 i.putExtra("code", resultCode)
                 i.putExtra("data", data)
+                i.putExtra("record", pendingRecord)
+                pendingRecord = false
                 startForegroundService(i)
             } else {
                 toast("Izin tangkap layar ditolak")

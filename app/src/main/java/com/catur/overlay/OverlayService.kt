@@ -7,6 +7,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.RectF
@@ -18,6 +19,7 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
@@ -32,12 +34,14 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import com.catur.overlay.chess.Analyzer
 import com.catur.overlay.chess.Engine
 import com.catur.overlay.chess.Game
 import com.catur.overlay.chess.Insight
 import com.catur.overlay.chess.Move
 import com.catur.overlay.chess.MoveDetector
 import com.catur.overlay.chess.Position
+import com.catur.overlay.chess.UciEngine
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -61,11 +65,12 @@ class OverlayService : Service() {
     private lateinit var prefs: Prefs
     private val handler = Handler(Looper.getMainLooper())
     private val executor = Executors.newSingleThreadExecutor()
-    private var currentEngine: Engine? = null
+    private var currentEngine: Analyzer? = null
     private var analysisToken = 0
+    @Volatile private var uci: UciEngine? = null
+    @Volatile private var engineName = "Mesin Java (cadangan)"
 
     private var game = Game()
-    private var savedFinished = false
 
     // ---- UI
     private var uiCreated = false
@@ -79,6 +84,7 @@ class OverlayService : Service() {
     private lateinit var tvInsight: TextView
     private lateinit var tvStatus: TextView
     private lateinit var btnAuto: TextView
+    private lateinit var btnRec: TextView
     private lateinit var btnArrow: TextView
     private lateinit var btnTime: TextView
     private lateinit var btnSide: TextView
@@ -97,6 +103,14 @@ class OverlayService : Service() {
     private var unmatched = 0
     private var skipDetect = false
     private var capturing = false
+    private var captureThread: HandlerThread? = null
+    @Volatile private var captureHandler: Handler? = null
+    @Volatile private var recorder: ScreenRecorder? = null
+    @Volatile private var frameBmp: Bitmap? = null
+    @Volatile private var latestSig: IntArray? = null
+    @Volatile private var lastPushNs = 0L
+    private var capW = 0
+    private var capH = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -104,6 +118,7 @@ class OverlayService : Service() {
         super.onCreate()
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         prefs = Prefs(this)
+        startStockfishAsync()
     }
 
     @Suppress("DEPRECATION")
@@ -128,13 +143,15 @@ class OverlayService : Service() {
             ACTION_PROJECTION -> {
                 val data = intent?.getParcelableExtra<Intent>("data")
                 val code = intent?.getIntExtra("code", 0) ?: 0
-                if (data != null) startCapture(code, data)
+                if (data != null) {
+                    startCapture(code, data)
+                    if (intent.getBooleanExtra("record", false)) startRecording()
+                }
             }
             ACTION_SET_FEN -> {
                 val fen = intent?.getStringExtra("fen") ?: ""
                 try {
                     game = Game(fen)
-                    savedFinished = false
                     resyncBaseline()
                     onPositionChanged()
                     toast("Posisi diatur dari FEN")
@@ -150,9 +167,9 @@ class OverlayService : Service() {
     override fun onDestroy() {
         running = false
         stopCapture()
-        if (game.moveCount() > 0 && !savedFinished) saveGame()
         executor.shutdownNow()
         currentEngine?.stop()
+        uci?.close()
         handler.removeCallbacksAndMessages(null)
         if (uiCreated) {
             safeRemove(bubble)
@@ -337,11 +354,12 @@ class OverlayService : Service() {
         btnSide = makeButton("Saya: Putih") { toggleSide() }
         btnAuto = makeButton("Auto ▶") { onAutoClicked() }
         btnArrow = makeButton("Panah: ON") { toggleArrow() }
-        btnTime = makeButton("1.5s") { cycleTime() }
+        btnTime = makeButton("2.0s") { cycleTime() }
+        btnRec = makeButton("Rekam ●") { onRecordClicked() }
         panel.addView(row(
             makeButton("↶ Undo") { onUndo() },
             makeButton("Reset") { onReset() },
-            makeButton("Simpan") { toast(saveGame() ?: "Belum ada langkah") },
+            btnRec,
             makeButton("Tutup") { stopSelf() }
         ))
         panel.addView(row(btnSide, makeButton("Kalibrasi") { startCalibration() }, btnAuto))
@@ -368,6 +386,7 @@ class OverlayService : Service() {
         btnArrow.text = if (prefs.showArrow) "Panah: ON" else "Panah: OFF"
         btnTime.text = String.format(Locale.US, "Analisis %.1fs", prefs.thinkMs / 1000.0)
         btnAuto.text = if (capturing) "Auto ■" else "Auto ▶"
+        btnRec.text = if (recorder != null) "Rekam ■" else "Rekam ●"
     }
 
     // ------------------------------------------------------------- tombol
@@ -388,9 +407,9 @@ class OverlayService : Service() {
 
     private fun cycleTime() {
         prefs.thinkMs = when (prefs.thinkMs) {
-            500L -> 1500L
-            1500L -> 4000L
-            else -> 500L
+            1000L -> 2000L
+            2000L -> 5000L
+            else -> 1000L
         }
         refreshButtons()
         onPositionChanged()
@@ -398,16 +417,13 @@ class OverlayService : Service() {
 
     private fun onUndo() {
         if (game.undo()) {
-            savedFinished = false
             resyncBaseline()
             onPositionChanged()
         }
     }
 
     private fun onReset() {
-        if (game.moveCount() > 0) saveGame()
         game = Game()
-        savedFinished = false
         resyncBaseline()
         onPositionChanged()
         toast("Partai baru dimulai")
@@ -415,6 +431,7 @@ class OverlayService : Service() {
 
     private fun onAutoClicked() {
         if (capturing) {
+            stopRecording(true)
             stopCapture()
             refreshButtons()
             toast("Auto-rekam dihentikan")
@@ -559,17 +576,13 @@ class OverlayService : Service() {
         if (status.isNotEmpty()) {
             tvBest.text = status
             tvLines.text = ""
-            tvInsight.text = "Partai selesai. PGN tersimpan otomatis."
+            tvInsight.text = "Partai selesai."
             currentEngine?.stop()
             analysisToken++
-            if (!savedFinished) {
-                savedFinished = true
-                saveGame()
-            }
             return
         }
         tvBest.text = "Menganalisis…"
-        tvStatus.text = "Langkah ke-" + game.moveCount() + (if (capturing) " · auto-rekam aktif" else "")
+        tvStatus.text = "Langkah ke-" + game.moveCount() + (if (capturing) " · layar aktif" else "")
         startAnalysis()
     }
 
@@ -577,7 +590,9 @@ class OverlayService : Service() {
         analysisToken++
         val token = analysisToken
         currentEngine?.stop()
-        val eng = Engine()
+        val u = uci
+        val eng: Analyzer = if (u != null && u.isAlive) u else Engine()
+        engineName = if (eng is UciEngine) eng.name else "Mesin Java (cadangan)"
         currentEngine = eng
         val pos = game.current()
         val hist = game.history()
@@ -620,33 +635,42 @@ class OverlayService : Service() {
         tvLines.text = sb.toString().trimEnd()
         val notes = Insight.describe(pos, res, hist)
         tvInsight.text = notes.joinToString("\n") { "• $it" }
-        tvStatus.text = "Kedalaman " + res.depth + " · " + res.nodes / 1000 + "k node · " +
-            res.millis + " ms" + (if (capturing) " · auto-rekam aktif" else "")
+        tvStatus.text = engineName + " · d" + res.depth + " · " + res.nodes / 1000 + "k node" +
+            (if (capturing) " · layar aktif" else "")
         boardView.hintFrom = if (mine) Move.from(best.move) else -1
         boardView.hintTo = if (mine) Move.to(best.move) else -1
         boardView.invalidate()
         if (mine && prefs.showArrow) setArrow(Move.from(best.move), Move.to(best.move)) else clearArrow()
     }
 
-    // ------------------------------------------------------------ simpan PGN
+    // --------------------------------------------------------------- Stockfish
 
-    private fun saveGame(): String? {
-        if (game.moveCount() == 0) return null
-        return try {
-            val dir = File(getExternalFilesDir(null), "games")
-            dir.mkdirs()
-            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            val f = File(dir, "partai_$stamp.pgn")
-            val white = if (prefs.playBlack) "Lawan" else "Saya"
-            val black = if (prefs.playBlack) "Saya" else "Lawan"
-            f.writeText(game.toPgn(white, black, "Catur Overlay"))
-            "Disimpan: " + f.name
-        } catch (e: Exception) {
-            "Gagal menyimpan PGN"
-        }
+    /** Jalankan Stockfish (libstockfish.so dari paket APK) di thread terpisah. */
+    private fun startStockfishAsync() {
+        val dir = applicationInfo.nativeLibraryDir
+        Thread {
+            try {
+                val path = "$dir/libstockfish.so"
+                if (!File(path).exists()) throw java.io.IOException("libstockfish.so tidak ada")
+                val cores = Runtime.getRuntime().availableProcessors()
+                val threads = Math.max(1, Math.min(4, cores - 1))
+                val e = UciEngine.start(path, threads, 64)
+                uci = e
+                engineName = e.name
+                handler.post {
+                    if (uiCreated) {
+                        toast("Mesin: " + e.name)
+                        onPositionChanged()
+                    }
+                }
+            } catch (ex: Exception) {
+                engineName = "Mesin Java (cadangan)"
+                handler.post { if (uiCreated) toast("Stockfish tidak tersedia, memakai mesin cadangan") }
+            }
+        }.start()
     }
 
-    // --------------------------------------------------- tangkap layar & deteksi
+    // --------------------------------------------- tangkap layar, rekam, deteksi
 
     @Suppress("DEPRECATION")
     private fun startCapture(code: Int, data: Intent) {
@@ -657,6 +681,7 @@ class OverlayService : Service() {
             proj.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
                     handler.post {
+                        stopRecording(true)
                         stopCapture()
                         if (uiCreated) refreshButtons()
                     }
@@ -668,21 +693,33 @@ class OverlayService : Service() {
             val display = (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager)
                 .getDisplay(Display.DEFAULT_DISPLAY)
             display.getRealMetrics(dm)
-            val reader = ImageReader.newInstance(dm.widthPixels, dm.heightPixels, PixelFormat.RGBA_8888, 2)
+            capW = dm.widthPixels
+            capH = dm.heightPixels
+
+            val ct = HandlerThread("catur-capture")
+            ct.start()
+            captureThread = ct
+            val ch = Handler(ct.looper)
+            captureHandler = ch
+
+            val reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 3)
             imageReader = reader
+            reader.setOnImageAvailableListener({ r -> onImage(r) }, ch)
             virtualDisplay = proj.createVirtualDisplay(
-                "catur-capture", dm.widthPixels, dm.heightPixels, dm.densityDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.surface, null, handler
+                "catur-capture", capW, capH, dm.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.surface, null, null
             )
             capturing = true
             baseline = null
             lastFrame = null
+            latestSig = null
             stableFrames = 0
             unmatched = 0
             skipDetect = true
-            handler.postDelayed(captureTick, CAPTURE_MS)
+            ch.postDelayed(heartbeat, 500)
+            handler.postDelayed(detectTick, CAPTURE_MS)
             refreshButtons()
-            toast("Auto-rekam aktif. Pastikan papan di layar sesuai posisi saat ini.")
+            toast("Layar ditangkap. Auto-analisis butuh papan terkalibrasi; rekam video bisa kapan saja.")
         } catch (e: Exception) {
             capturing = false
             toast("Gagal memulai tangkap layar")
@@ -690,14 +727,22 @@ class OverlayService : Service() {
     }
 
     private fun stopCapture() {
+        stopRecording(false)
         capturing = false
-        handler.removeCallbacks(captureTick)
+        handler.removeCallbacks(detectTick)
+        captureHandler?.removeCallbacksAndMessages(null)
+        try { imageReader?.setOnImageAvailableListener(null, null) } catch (e: Exception) { }
         try { virtualDisplay?.release() } catch (e: Exception) { }
         try { imageReader?.close() } catch (e: Exception) { }
         try { projection?.stop() } catch (e: Exception) { }
+        try { captureThread?.quitSafely() } catch (e: Exception) { }
         virtualDisplay = null
         imageReader = null
         projection = null
+        captureThread = null
+        captureHandler = null
+        frameBmp = null
+        latestSig = null
         baseline = null
         lastFrame = null
     }
@@ -710,13 +755,114 @@ class OverlayService : Service() {
         skipDetect = true
     }
 
-    private val captureTick = object : Runnable {
+    // ---- rekam layar ke video
+
+    private fun onRecordClicked() {
+        if (recorder != null) {
+            stopRecording(true)
+            return
+        }
+        if (!capturing) {
+            val i = Intent(this, MainActivity::class.java)
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            i.putExtra("request_projection", true)
+            i.putExtra("from_overlay", true)
+            i.putExtra("start_record", true)
+            startActivity(i)
+            return
+        }
+        startRecording()
+    }
+
+    private fun startRecording() {
+        if (recorder != null || !capturing) return
+        try {
+            val r = ScreenRecorder(this, capW, capH)
+            r.start()
+            lastPushNs = 0L
+            recorder = r
+            if (uiCreated) refreshButtons()
+            toast("Merekam layar. Ketuk Rekam ■ untuk berhenti.")
+        } catch (e: Exception) {
+            recorder = null
+            toast("Gagal memulai rekaman: " + (e.message ?: "kesalahan encoder"))
+        }
+    }
+
+    private fun stopRecording(announce: Boolean) {
+        val r = recorder ?: return
+        recorder = null
+        val name = r.outputName
+        val saved = r.stop()
+        if (uiCreated) refreshButtons()
+        if (announce) {
+            toast(if (saved) "Video tersimpan: Movies/CaturOverlay/$name" else "Rekaman kosong, tidak disimpan")
+        }
+    }
+
+    // ---- penerimaan frame (thread tangkap)
+
+    private fun onImage(r: ImageReader) {
+        val img: android.media.Image? = try {
+            r.acquireLatestImage()
+        } catch (e: Exception) {
+            null
+        }
+        if (img == null) return
+        try {
+            val sig = computeSignature(img)
+            if (sig != null) latestSig = sig
+            val rec = recorder
+            if (rec != null && rec.active) {
+                val now = System.nanoTime()
+                if (now - lastPushNs >= 60_000_000L) {
+                    val plane = img.planes[0]
+                    val bw = plane.rowStride / plane.pixelStride
+                    var bmp = frameBmp
+                    if (bmp == null || bmp.width != bw || bmp.height != img.height) {
+                        bmp = Bitmap.createBitmap(bw, img.height, Bitmap.Config.ARGB_8888)
+                        frameBmp = bmp
+                    }
+                    val buf = plane.buffer
+                    buf.rewind()
+                    bmp.copyPixelsFromBuffer(buf)
+                    rec.push(bmp)
+                    lastPushNs = now
+                }
+            }
+        } catch (e: Exception) {
+            // abaikan frame bermasalah
+        } finally {
+            img.close()
+        }
+    }
+
+    /** Layar statis tidak mengirim frame baru: ulangi frame terakhir agar video tetap berjalan. */
+    private val heartbeat = object : Runnable {
+        override fun run() {
+            val rec = recorder
+            val bmp = frameBmp
+            if (rec != null && rec.active && bmp != null) {
+                val now = System.nanoTime()
+                if (now - lastPushNs > 500_000_000L) {
+                    rec.push(bmp)
+                    lastPushNs = now
+                }
+            }
+            captureHandler?.postDelayed(this, 500)
+        }
+    }
+
+    // ---- deteksi langkah (thread utama)
+
+    private val detectTick = object : Runnable {
         override fun run() {
             if (!capturing) return
             try {
-                processFrame()
+                val s = latestSig
+                if (s != null) processSignature(s)
             } catch (e: Exception) {
-                // abaikan frame bermasalah
+                // abaikan
             }
             handler.postDelayed(this, CAPTURE_MS)
         }
@@ -730,14 +876,16 @@ class OverlayService : Service() {
         val rowStride = plane.rowStride
         val pixStride = plane.pixelStride
         val cs = prefs.boardSize / 8f
+        val left = prefs.boardLeft
+        val top = prefs.boardTop
         val out = IntArray(64 * SAMPLES * SAMPLES)
         var k = 0
         for (r in 0..7) {
             for (c in 0..7) {
                 for (j in 0 until SAMPLES) {
                     for (i in 0 until SAMPLES) {
-                        val x = (prefs.boardLeft + c * cs + (i + 0.5f) * cs / SAMPLES).toInt()
-                        val y = (prefs.boardTop + r * cs + (j + 0.5f) * cs / SAMPLES).toInt()
+                        val x = (left + c * cs + (i + 0.5f) * cs / SAMPLES).toInt()
+                        val y = (top + r * cs + (j + 0.5f) * cs / SAMPLES).toInt()
                         var lum = 0
                         if (x >= 0 && y >= 0 && x < img.width && y < img.height) {
                             val idx = y * rowStride + x * pixStride
@@ -778,16 +926,7 @@ class OverlayService : Service() {
         return d
     }
 
-    private fun processFrame() {
-        val reader = imageReader ?: return
-        val img = reader.acquireLatestImage() ?: return
-        val sig: IntArray? = try {
-            computeSignature(img)
-        } finally {
-            img.close()
-        }
-        if (sig == null) return
-
+    private fun processSignature(sig: IntArray) {
         val base = baseline
         val prev = lastFrame
         lastFrame = sig

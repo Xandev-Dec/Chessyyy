@@ -10,7 +10,7 @@ import java.util.List;
  * negamax alpha-beta, iterative deepening, quiescence search, ekstensi skak,
  * urutan langkah MVV-LVA dan evaluasi material + piece-square table.
  */
-public final class Engine {
+public final class Engine implements Analyzer {
     public static final int MATE = 30000;
     private static final int INF = 1_000_000;
     private static final int MAXPLY = 64;
@@ -39,9 +39,9 @@ public final class Engine {
     private final int[] pvLen = new int[MAXPLY + 2];
 
     /** Hentikan analisis yang sedang berjalan dari thread lain. */
-    public void stop() { stopFlag = true; }
+    @Override public void stop() { stopFlag = true; }
 
-    public Result analyze(Position root, int maxDepth, long timeMs, int multiPv) {
+    @Override public Result analyze(Position root, int maxDepth, long timeMs, int multiPv) {
         long start = System.currentTimeMillis();
         deadline = start + timeMs;
         stopFlag = false;
