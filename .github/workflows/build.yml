@@ -1,0 +1,51 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Uji mesin catur (perft + taktik)
+        run: |
+          mkdir -p /tmp/chess-out
+          javac -d /tmp/chess-out app/src/main/java/com/catur/overlay/chess/*.java tests/PerftTest.java
+          java -cp /tmp/chess-out PerftTest
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build APK debug
+        run: gradle --no-daemon :app:assembleDebug
+
+      - name: Siapkan file APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk catur-overlay.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: catur-overlay-apk
+          path: catur-overlay.apk
+
+      - name: Rilis (hanya untuk tag v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: catur-overlay.apk
