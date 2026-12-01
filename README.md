@@ -1,44 +1,36 @@
 # ♞ Catur Overlay
 
-Overlay catur melayang untuk Android, bertenaga **Stockfish asli** (kekuatan level Stockfish):
-menampilkan **langkah terbaik** (panah hijau di atas papan aplikasi catur apa pun), 3 variasi
-terbaik, evaluasi, penjelasan posisi dalam bahasa Indonesia, dan **merekam layar menjadi video MP4**.
+Papan analisis catur melayang untuk Android, bertenaga **Stockfish asli**: gerakkan bidak langsung
+di papan, lihat **langkah terbaik** (panah hijau), 3 variasi terbaik, evaluasi, penjelasan posisi
+dalam bahasa Indonesia, dan **rekam layar menjadi video MP4**.
 
-> **Fair play.** Gunakan untuk analisis, latihan, melawan bot, dan mengulas partai sendiri.
+> **Fair play.** Gunakan untuk analisis, latihan, dan mengulas partai sendiri.
 > Jangan dipakai pada partai online berperingkat atau turnamen: itu melanggar aturan chess.com,
 > lichess, dan situs lain, dan akun bisa diblokir.
 
 ## Fitur
+- **Papan analisis interaktif**: seret bidak ke kotak tujuan, atau ketuk bidak lalu kotak tujuan.
+  Titik hijau menandai langkah legal bidak yang dipilih (cincin = menangkap). Hanya langkah legal
+  yang diterima, termasuk rokade, en passant, dan **promosi** (pilih menteri/benteng/gajah/kuda).
+- **Tanpa kalibrasi** dan tanpa membaca layar aplikasi lain, jadi tidak ada langkah yang terlewat.
 - **Stockfish 19** dikompilasi untuk Android arm64 langsung di GitHub Actions dan dijalankan lewat
   protokol UCI (multi-thread, NNUE, 3 variasi/MultiPV). Bila Stockfish tidak bisa jalan
   (mis. HP 32-bit), aplikasi otomatis memakai mesin Java cadangan yang lebih lemah.
 - **Rekam layar → video MP4** (H.264). Tombol **Rekam ●** di panel overlay. Video tersimpan di galeri:
   `Movies/CaturOverlay` (Android 10+) atau `Android/data/com.catur.overlay/files/Movies/CaturOverlay`.
-  Rekaman berjalan walau papan belum dikalibrasi.
-- **Panah langkah terbaik** di atas papan asli. Kalibrasi sekali dengan menyeret kotak mengikuti papan.
-- **Auto-analisis**: membaca perubahan tiap kotak papan di layar untuk mengikuti langkah kedua pihak,
-  lalu menganalisis posisi terbaru. Tanpa pengenalan bidak: posisi sebelumnya diketahui, cukup
-  mencocokkan langkah legal dengan kotak yang berubah.
 - **Penjelasan**: fase permainan, nama pembukaan, bidak terancam, keselamatan raja, bidak lolos,
   peluang menang, dan saran strategi.
-- Undo, ketuk dua kotak di papan mini untuk memasukkan langkah manual, balik papan (main hitam),
-  atur posisi dari FEN, atur waktu analisis (1 / 2 / 5 detik).
+- Undo, reset, putar papan, atur posisi dari FEN, atur waktu analisis (1 / 2 / 5 detik).
 
 ## Cara pakai
 1. Pasang APK, buka aplikasi, tekan **1. Izinkan tampil di atas aplikasi lain**.
-2. Tekan **2. Mulai overlay**. Ikon ♞ kuning muncul di layar; ketuk untuk membuka panel.
-3. **Rekam video**: ketuk **Rekam ●** lalu izinkan tangkap layar. Ketuk **Rekam ■** untuk berhenti.
-4. **Saran langkah**: buka aplikasi catur → **Kalibrasi** → seret dari sudut kiri-atas ke kanan-bawah
-   papan → pilih **Saya: Putih/Hitam** → **Auto ▶**. Posisi di layar harus sama dengan posisi di
-   aplikasi (partai baru = posisi awal; partai berjalan: isi FEN di layar utama).
-5. Letakkan panel di luar area papan agar tidak menutupi bidak. Panel dan panah ikut terekam di video.
+2. Tekan **2. Mulai overlay**. Ikon ♞ kuning muncul di layar; ketuk untuk membuka papan analisis.
+3. Seret bidak untuk melangkah. Stockfish langsung menganalisis posisi baru untuk pihak yang jalan.
+   Gunakan **Undo** untuk mundur, **Reset** untuk posisi awal, **Putar** untuk membalik papan.
+4. **Rekam video**: ketuk **Rekam ●** lalu izinkan tangkap layar. Ketuk **Rekam ■** untuk berhenti.
+5. Pindahkan panel dengan menyeret judulnya. Panel ikut terekam di video.
 
 ## Keterbatasan
-- Deteksi otomatis berbasis perubahan visual: animasi, premove sangat cepat, atau tema papan
-  berefek berlebihan bisa membuat langkah terlewat. Pakai **Undo** atau ketuk langkah manual.
-  Matikan **Panah** untuk deteksi paling stabil.
-- Promosi pada deteksi otomatis diasumsikan ke menteri.
-- Orientasi layar dianggap tetap (potret). Kalibrasi ulang bila layar diputar.
 - Video belum menyertakan suara (Android tidak mengizinkan merekam audio sistem dengan cara ini).
 - Stockfish hanya dibundel untuk arm64-v8a (hampir semua HP Android modern).
 
@@ -58,10 +50,10 @@ Build lokal tanpa Stockfish (memakai mesin Java cadangan): `gradle :app:assemble
 ```
 app/src/main/java/com/catur/overlay/
   chess/   Position (aturan), Engine (mesin Java cadangan), UciEngine (Stockfish via UCI),
-           Insight (penjelasan), Game (riwayat langkah), MoveDetector (deteksi langkah dari layar)
-  OverlayService.kt   overlay, tangkap layar, deteksi, analisis
+           Insight (penjelasan), Game (riwayat langkah)
+  OverlayService.kt   overlay, papan analisis, analisis, perekam
   ScreenRecorder.kt   perekam layar → MP4
-  Views.kt            papan mini, panah, kalibrasi
+  Views.kt            papan interaktif (seret bidak, titik langkah legal, promosi)
   MainActivity.kt     izin, mulai/stop, FEN
 tests/                PerftTest, UciTest, fake_uci.py
 ```
