@@ -99,8 +99,9 @@ class MainActivity : Activity() {
         root.addView(text("♞ Catur Overlay", 28f, "#FFC107"))
         root.addView(
             text(
-                "Asisten catur melayang bertenaga Stockfish: menampilkan langkah terbaik, " +
-                    "menjelaskan posisi, dan merekam layar menjadi video.", 14f, "#CFD8DC"
+                "Papan analisis melayang bertenaga Stockfish: gerakkan bidak langsung di papan, " +
+                    "lihat langkah terbaik dan penjelasan posisi, lalu rekam layar menjadi video.",
+                14f, "#CFD8DC"
             )
         )
         tvStatus = text("", 13f, "#69F0AE")
@@ -109,13 +110,14 @@ class MainActivity : Activity() {
         root.addView(button("1. Izinkan tampil di atas aplikasi lain") { requestOverlayPermission() })
         root.addView(button("2. Mulai overlay") { startOverlay() })
         root.addView(text(
-            "Setelah overlay tampil: buka aplikasi catur Anda, ketuk ikon ♞ kuning. " +
-                "\"Rekam ●\" merekam layar ke video (tersimpan di galeri, folder Movies/CaturOverlay). " +
-                "Untuk saran langkah otomatis: \"Kalibrasi\" (seret kotak mengikuti papan) lalu \"Auto ▶\" " +
-                "(posisi awal harus sama dengan posisi di aplikasi).", 12f, "#90A4AE"
+            "Setelah overlay tampil, ketuk ikon ♞ kuning untuk membuka papan analisis. " +
+                "Seret bidak ke kotak tujuan (atau ketuk bidak lalu kotaknya); Stockfish langsung " +
+                "menganalisis posisi baru. Tidak perlu kalibrasi. " +
+                "\"Rekam ●\" merekam layar ke video (tersimpan di galeri, folder Movies/CaturOverlay).",
+            12f, "#90A4AE"
         ))
 
-        root.addView(text("Atur posisi dari FEN (bila partai sudah berjalan):", 13f, "#CFD8DC"))
+        root.addView(text("Atur posisi dari FEN:", 13f, "#CFD8DC"))
         etFen = EditText(this)
         etFen.setTextColor(Color.WHITE)
         etFen.setHintTextColor(Color.parseColor("#607D8B"))
@@ -134,7 +136,7 @@ class MainActivity : Activity() {
 
         root.addView(
             text(
-                "Gunakan untuk analisis, latihan, melawan bot, dan mengulas partai sendiri. " +
+                "Gunakan untuk analisis, latihan, dan mengulas partai sendiri. " +
                     "Jangan dipakai pada partai online berperingkat atau turnamen: itu melanggar " +
                     "aturan fair play situs catur dan dapat membuat akun diblokir.", 12f, "#FF8A65"
             )
