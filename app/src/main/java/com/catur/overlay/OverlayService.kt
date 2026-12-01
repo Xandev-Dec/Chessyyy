@@ -11,7 +11,6 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -40,16 +39,17 @@ import com.catur.overlay.chess.Engine
 import com.catur.overlay.chess.Game
 import com.catur.overlay.chess.Insight
 import com.catur.overlay.chess.Move
-import com.catur.overlay.chess.MoveDetector
 import com.catur.overlay.chess.Position
 import com.catur.overlay.chess.UciEngine
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Arrays
-import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 
+/**
+ * Overlay papan analisis: papan mini yang bisa digerakkan langsung (seret bidak atau ketuk dua kotak),
+ * dianalisis Stockfish setiap posisi berubah. Tidak perlu kalibrasi dan tidak membaca layar aplikasi lain.
+ * Perekaman layar ke video tetap tersedia.
+ */
 class OverlayService : Service() {
 
     companion object {
@@ -59,9 +59,6 @@ class OverlayService : Service() {
         const val ACTION_STOP = "com.catur.overlay.STOP"
         const val CHANNEL = "catur_overlay"
         const val NOTIF_ID = 77
-        private const val SAMPLES = 5            // titik sampel per sisi kotak
-        private const val CAPTURE_MS = 200L      // jeda pemeriksaan langkah baru
-        private const val UNMATCHED_LIMIT = 10   // ~2 detik perubahan tak cocok sebelum baseline direset
     }
 
     private lateinit var wm: WindowManager
@@ -88,33 +85,21 @@ class OverlayService : Service() {
     private lateinit var tvLines: TextView
     private lateinit var tvInsight: TextView
     private lateinit var tvStatus: TextView
-    private lateinit var btnAuto: TextView
     private lateinit var btnRec: TextView
     private lateinit var btnArrow: TextView
     private lateinit var btnTime: TextView
     private lateinit var btnSide: TextView
-    private var arrowView: ArrowView? = null
-    private var arrowLp: WindowManager.LayoutParams? = null
-    private var calibrateView: CalibrateView? = null
     private var panelVisible = false
 
-    // ---- Tangkap layar
+    // ---- Tangkap layar (hanya untuk merekam video)
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
-    private var baseline: IntArray? = null
-    private var lastFrame: IntArray? = null
-    private var stableFrames = 0
-    private var unmatched = 0
-    private var skipDetect = false
-    /** Kotak yang tertutup panah overlay yang baru dipasang/dihapus; diabaikan saat mendeteksi langkah. */
-    private val skipMask = BooleanArray(64)
     private var capturing = false
     private var captureThread: HandlerThread? = null
     @Volatile private var captureHandler: Handler? = null
     @Volatile private var recorder: ScreenRecorder? = null
     @Volatile private var frameBmp: Bitmap? = null
-    @Volatile private var latestSig: IntArray? = null
     @Volatile private var lastPushNs = 0L
     private var capW = 0
     private var capH = 0
@@ -171,7 +156,6 @@ class OverlayService : Service() {
                 val fen = intent?.getStringExtra("fen") ?: ""
                 try {
                     game = Game(fen)
-                    resyncBaseline()
                     onPositionChanged()
                     toast("Posisi diatur dari FEN")
                 } catch (e: Exception) {
@@ -194,8 +178,6 @@ class OverlayService : Service() {
             safeRemove(bubble)
             safeRemove(panel)
         }
-        arrowView?.let { safeRemove(it) }
-        calibrateView?.let { safeRemove(it) }
         super.onDestroy()
     }
 
@@ -209,7 +191,7 @@ class OverlayService : Service() {
         val n = Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .setContentTitle("Catur Overlay aktif")
-            .setContentText("Ketuk ikon ♞ yang melayang untuk membuka panel analisis")
+            .setContentText("Ketuk ikon ♞ yang melayang untuk membuka papan analisis")
             .setOngoing(true)
             .build()
         if (Build.VERSION.SDK_INT >= 34) {
@@ -308,19 +290,19 @@ class OverlayService : Service() {
         }
     }
 
-    /** Ukuran papan mini (px): menyesuaikan lebar dan tinggi layar saat ini. */
+    /** Ukuran papan (px): dibuat sebesar mungkin supaya bidak mudah digeser. */
     private fun boardPx(): Int {
         val dm = resources.displayMetrics
         val maxW = dm.widthPixels - dp(16)
-        val b = minOf(dp(230), dm.heightPixels - dp(40), (maxW * 0.46f).toInt())
-        return maxOf(b, dp(140))
+        val b = minOf(dp(270), dm.heightPixels - dp(40), (maxW * 0.55f).toInt())
+        return maxOf(b, dp(150))
     }
 
     /** Lebar kolom informasi di sebelah kanan papan (px). */
     private fun rightPx(board: Int): Int {
         val dm = resources.displayMetrics
         val maxW = dm.widthPixels - dp(16)
-        return maxOf(minOf(dp(250), maxW - board - dp(24)), dp(150))
+        return maxOf(minOf(dp(230), maxW - board - dp(24)), dp(140))
     }
 
     private fun applyPanelSizes() {
@@ -358,16 +340,16 @@ class OverlayService : Service() {
 
         boardView = BoardView(this)
         boardView.flipped = prefs.playBlack
-        boardView.onSquareTap = { sq -> onManualTap(sq) }
+        boardView.onMove = { m -> onUserMove(m) }
         panel.addView(boardView)
 
         rightCol = LinearLayout(this)
         rightCol.orientation = LinearLayout.VERTICAL
         panel.addView(rightCol)
 
-        // header: judul (seret di sini) + tombol tutup panel
+        // header: judul (seret di sini) + tombol sembunyikan + tombol tutup
         val title = TextView(this)
-        title.text = "\u265e Catur Overlay  (seret)"
+        title.text = "\u265e Papan Analisis  (seret)"
         title.setTextColor(Color.parseColor("#FFC107"))
         title.textSize = 12f
         title.setPadding(0, dp(4), 0, dp(4))
@@ -377,15 +359,28 @@ class OverlayService : Service() {
         btnHide.textSize = 16f
         btnHide.setTextColor(Color.WHITE)
         btnHide.gravity = Gravity.CENTER
-        btnHide.setPadding(dp(14), dp(1), dp(14), dp(1))
+        btnHide.setPadding(dp(12), dp(1), dp(12), dp(1))
         btnHide.background = rounded(Color.parseColor("#37474F"), 6)
         btnHide.setOnClickListener { togglePanel() }
-        rightCol.addView(row(title, btnHide))
+        val btnClose = TextView(this)
+        btnClose.text = "\u2715"
+        btnClose.textSize = 14f
+        btnClose.setTextColor(Color.WHITE)
+        btnClose.gravity = Gravity.CENTER
+        btnClose.setPadding(dp(10), dp(3), dp(10), dp(3))
+        btnClose.background = rounded(Color.parseColor("#B71C1C"), 6)
+        val closeLp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+        closeLp.leftMargin = dp(4)
+        btnClose.layoutParams = closeLp
+        btnClose.setOnClickListener { stopSelf() }
+        rightCol.addView(row(title, btnHide, btnClose))
 
         tvStatus = TextView(this)
         tvStatus.setTextColor(Color.parseColor("#90A4AE"))
         tvStatus.textSize = 10f
-        tvStatus.text = "Siap. Ketuk dua kotak untuk memasukkan langkah."
+        tvStatus.text = "Siap. Seret bidak atau ketuk dua kotak."
         rightCol.addView(tvStatus)
 
         tvBest = TextView(this)
@@ -407,8 +402,7 @@ class OverlayService : Service() {
         insightScroll.addView(tvInsight)
         rightCol.addView(insightScroll)
 
-        btnSide = makeButton("Saya: Putih") { toggleSide() }
-        btnAuto = makeButton("Auto \u25b6") { onAutoClicked() }
+        btnSide = makeButton("Putar") { toggleSide() }
         btnArrow = makeButton("Panah: ON") { toggleArrow() }
         btnTime = makeButton("2.0s") { cycleTime() }
         btnRec = makeButton("Rekam \u25cf") { onRecordClicked() }
@@ -417,8 +411,7 @@ class OverlayService : Service() {
             makeButton("Reset") { onReset() },
             btnRec
         ))
-        rightCol.addView(row(btnSide, makeButton("Kalibrasi") { startCalibration() }, btnAuto))
-        rightCol.addView(row(btnArrow, btnTime, makeButton("Tutup") { stopSelf() }))
+        rightCol.addView(row(btnSide, btnArrow, btnTime))
 
         applyPanelSizes()
 
@@ -439,11 +432,10 @@ class OverlayService : Service() {
     }
 
     private fun refreshButtons() {
-        btnSide.text = if (prefs.playBlack) "Saya: Hitam" else "Saya: Putih"
+        btnSide.text = if (prefs.playBlack) "Bawah: Hitam" else "Bawah: Putih"
         btnArrow.text = if (prefs.showArrow) "Panah: ON" else "Panah: OFF"
         btnTime.text = String.format(Locale.US, "\u23f1 %.1fs", prefs.thinkMs / 1000.0)
-        btnAuto.text = if (capturing) "Auto ■" else "Auto ▶"
-        btnRec.text = if (recorder != null) "Rekam ■" else "Rekam ●"
+        btnRec.text = if (recorder != null) "Rekam \u25a0" else "Rekam \u25cf"
     }
 
     // ------------------------------------------------------------- tombol
@@ -451,15 +443,19 @@ class OverlayService : Service() {
     private fun toggleSide() {
         prefs.playBlack = !prefs.playBlack
         boardView.flipped = prefs.playBlack
-        arrowView?.flipped = prefs.playBlack
         refreshButtons()
-        onPositionChanged()
     }
 
     private fun toggleArrow() {
         prefs.showArrow = !prefs.showArrow
         refreshButtons()
-        if (!prefs.showArrow) clearArrow() else onPositionChanged()
+        if (!prefs.showArrow) {
+            boardView.hintFrom = -1
+            boardView.hintTo = -1
+            boardView.invalidate()
+        } else {
+            onPositionChanged()
+        }
     }
 
     private fun cycleTime() {
@@ -473,173 +469,21 @@ class OverlayService : Service() {
     }
 
     private fun onUndo() {
-        if (game.undo()) {
-            resyncBaseline()
-            onPositionChanged()
-        }
+        if (game.undo()) onPositionChanged()
     }
 
     private fun onReset() {
         game = Game()
-        resyncBaseline()
         onPositionChanged()
-        toast("Partai baru dimulai")
+        toast("Papan direset ke posisi awal")
     }
 
-    private fun onAutoClicked() {
-        if (capturing) {
-            stopRecording(true)
-            stopCapture()
-            refreshButtons()
-            toast("Auto-rekam dihentikan")
-            return
-        }
-        if (!prefs.hasBoard) {
-            toast("Kalibrasi papan dulu")
-            startCalibration()
-            return
-        }
-        val i = Intent(this, MainActivity::class.java)
-        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        i.putExtra("request_projection", true)
-        i.putExtra("from_overlay", true)
-        startActivity(i)
-    }
-
-    private fun onManualTap(sq: Int) {
-        val p = game.current()
-        val sel = boardView.selected
-        val mine = p.b[sq] != 0 && (p.b[sq] > 0) == (p.side > 0)
-        if (sel < 0) {
-            if (mine) boardView.selected = sq
-            return
-        }
-        if (mine) {
-            boardView.selected = sq
-            return
-        }
-        var chosen = -1
-        for (m in p.legal()) {
-            if (Move.from(m) == sel && Move.to(m) == sq) {
-                if (Move.promo(m) == 0 || Move.promo(m) == Position.Q) chosen = m
-            }
-        }
-        boardView.selected = -1
-        if (chosen >= 0 && game.play(chosen)) {
-            resyncBaseline()
-            onPositionChanged()
-        }
-    }
-
-    // ---------------------------------------------------------- kalibrasi
-
-    private fun startCalibration() {
-        if (calibrateView != null) return
-        panel.visibility = View.GONE
-        bubble.visibility = View.GONE
-        val cv = CalibrateView(this) { rect -> finishCalibration(rect) }
-        calibrateView = cv
-        val lp = overlayLp(
-            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-        )
-        if (Build.VERSION.SDK_INT >= 28) {
-            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-        }
-        wm.addView(cv, lp)
-    }
-
-    private fun finishCalibration(rect: RectF?) {
-        calibrateView?.let { safeRemove(it) }
-        calibrateView = null
-        bubble.visibility = View.VISIBLE
-        panel.visibility = if (panelVisible) View.VISIBLE else View.GONE
-        if (rect == null) {
-            toast("Kalibrasi dibatalkan (area terlalu kecil)")
-            return
-        }
-        prefs.boardLeft = rect.left
-        prefs.boardTop = rect.top
-        prefs.boardSize = rect.width()
-        val av = ensureArrowView()
-        av.board = rect
-        av.showGrid = true
-        skipDetect = true
-        handler.postDelayed({
-            av.showGrid = false
-            skipDetect = true
-        }, 2500)
-        toast("Papan tersimpan. Garis merah muda = grid yang dibaca.")
-        resyncBaseline()
-    }
-
-    // ------------------------------------------------------------- panah
-
-    private fun ensureArrowView(): ArrowView {
-        val existing = arrowView
-        if (existing != null) return existing
-        val av = ArrowView(this)
-        av.flipped = prefs.playBlack
-        val lp = overlayLp(
-            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-        )
-        if (Build.VERSION.SDK_INT >= 28) {
-            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-        }
-        wm.addView(av, lp)
-        arrowView = av
-        arrowLp = lp
-        if (prefs.hasBoard) {
-            av.board = RectF(
-                prefs.boardLeft, prefs.boardTop,
-                prefs.boardLeft + prefs.boardSize, prefs.boardTop + prefs.boardSize
-            )
-        }
-        return av
-    }
-
-    /** Tandai kotak yang dilalui panah dari f ke t (dan kedua ujungnya) agar diabaikan sementara. */
-    private fun markArrowSquares(f: Int, t: Int) {
-        if (f < 0 || t < 0) return
-        val fx = f and 7
-        val fy = f shr 3
-        val tx = t and 7
-        val ty = t shr 3
-        for (i in 0..16) {
-            val k = i / 16f
-            val x = Math.round(fx + (tx - fx) * k)
-            val y = Math.round(fy + (ty - fy) * k)
-            if (x in 0..7 && y in 0..7) skipMask[y * 8 + x] = true
-        }
-        skipMask[f] = true
-        skipMask[t] = true
-    }
-
-    private fun setArrow(from: Int, to: Int) {
-        if (!prefs.hasBoard) return
-        val av = ensureArrowView()
-        if (av.from != from || av.to != to) {
-            markArrowSquares(av.from, av.to)
-            markArrowSquares(from, to)
-            skipDetect = true
-        }
-        av.setMove(from, to)
-    }
-
-    private fun clearArrow() {
-        val av = arrowView ?: return
-        if (av.from >= 0) {
-            markArrowSquares(av.from, av.to)
-            skipDetect = true
-        }
-        av.setMove(-1, -1)
+    /** Dipanggil BoardView dengan langkah legal yang sudah dipilih pengguna. */
+    private fun onUserMove(m: Int) {
+        if (game.play(m)) onPositionChanged()
     }
 
     // ------------------------------------------------------------- analisis
-
-    private fun myTurn(p: Position): Boolean = (p.side == 1) != prefs.playBlack
 
     private fun onPositionChanged() {
         val p = game.current()
@@ -650,9 +494,7 @@ class OverlayService : Service() {
         boardView.lastTo = if (lm >= 0) Move.to(lm) else -1
         boardView.hintFrom = -1
         boardView.hintTo = -1
-        boardView.selected = -1
         boardView.invalidate()
-        clearArrow()
         val status = game.statusText()
         if (status.isNotEmpty()) {
             tvBest.text = status
@@ -663,7 +505,7 @@ class OverlayService : Service() {
             return
         }
         tvBest.text = "Menganalisis…"
-        tvStatus.text = "Langkah ke-" + game.moveCount() + (if (capturing) " · layar aktif" else "")
+        tvStatus.text = "Langkah ke-" + game.moveCount() + (if (capturing) " · merekam layar" else "")
         startAnalysis()
     }
 
@@ -704,10 +546,10 @@ class OverlayService : Service() {
 
     private fun showResult(pos: Position, res: Engine.Result, hist: String) {
         val best = res.best() ?: return
-        val mine = myTurn(pos)
         val san = pos.san(best.move)
         val score = Engine.scoreText(best.score, pos.side)
-        tvBest.text = (if (mine) "Langkah terbaik: " else "Lawan kemungkinan: ") + san + "  (" + score + ")"
+        val who = if (pos.side == 1) "Putih" else "Hitam"
+        tvBest.text = "Terbaik untuk $who: $san  ($score)"
         val sb = StringBuilder()
         for ((i, l) in res.lines.withIndex()) {
             sb.append(i + 1).append(". ").append(Engine.scoreText(l.score, pos.side)).append("  ")
@@ -717,11 +559,15 @@ class OverlayService : Service() {
         val notes = Insight.describe(pos, res, hist)
         tvInsight.text = notes.joinToString("\n") { "• $it" }
         tvStatus.text = engineName + " · d" + res.depth + " · " + res.nodes / 1000 + "k node" +
-            (if (capturing) " · layar aktif" else "")
-        boardView.hintFrom = if (mine) Move.from(best.move) else -1
-        boardView.hintTo = if (mine) Move.to(best.move) else -1
+            (if (capturing) " · merekam layar" else "")
+        if (prefs.showArrow) {
+            boardView.hintFrom = Move.from(best.move)
+            boardView.hintTo = Move.to(best.move)
+        } else {
+            boardView.hintFrom = -1
+            boardView.hintTo = -1
+        }
         boardView.invalidate()
-        if (mine && prefs.showArrow) setArrow(Move.from(best.move), Move.to(best.move)) else clearArrow()
     }
 
     // --------------------------------------------------------------- Stockfish
@@ -751,7 +597,7 @@ class OverlayService : Service() {
         }.start()
     }
 
-    // --------------------------------------------- tangkap layar, rekam, deteksi
+    // ------------------------------------------------- tangkap layar & rekam video
 
     @Suppress("DEPRECATION")
     private fun startCapture(code: Int, data: Intent) {
@@ -791,17 +637,8 @@ class OverlayService : Service() {
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.surface, null, null
             )
             capturing = true
-            baseline = null
-            lastFrame = null
-            latestSig = null
-            stableFrames = 0
-            unmatched = 0
-            skipDetect = true
-            Arrays.fill(skipMask, false)
             ch.postDelayed(heartbeat, 500)
-            handler.postDelayed(detectTick, CAPTURE_MS)
             refreshButtons()
-            toast("Layar ditangkap. Auto-analisis butuh papan terkalibrasi; rekam video bisa kapan saja.")
         } catch (e: Exception) {
             capturing = false
             toast("Gagal memulai tangkap layar")
@@ -811,7 +648,6 @@ class OverlayService : Service() {
     private fun stopCapture() {
         stopRecording(false)
         capturing = false
-        handler.removeCallbacks(detectTick)
         captureHandler?.removeCallbacksAndMessages(null)
         try { imageReader?.setOnImageAvailableListener(null, null) } catch (e: Exception) { }
         try { virtualDisplay?.release() } catch (e: Exception) { }
@@ -824,24 +660,13 @@ class OverlayService : Service() {
         captureThread = null
         captureHandler = null
         frameBmp = null
-        latestSig = null
-        baseline = null
-        lastFrame = null
     }
-
-    private fun resyncBaseline() {
-        baseline = null
-        lastFrame = null
-        stableFrames = 0
-        unmatched = 0
-        skipDetect = true
-    }
-
-    // ---- rekam layar ke video
 
     private fun onRecordClicked() {
         if (recorder != null) {
             stopRecording(true)
+            stopCapture() // lepaskan izin tangkap layar agar indikator rekam layar hilang
+            refreshButtons()
             return
         }
         if (!capturing) {
@@ -882,8 +707,7 @@ class OverlayService : Service() {
         }
     }
 
-    // ---- penerimaan frame (thread tangkap)
-
+    /** Penerimaan frame layar (thread tangkap): hanya diteruskan ke perekam video. */
     private fun onImage(r: ImageReader) {
         val img: android.media.Image? = try {
             r.acquireLatestImage()
@@ -892,8 +716,6 @@ class OverlayService : Service() {
         }
         if (img == null) return
         try {
-            val sig = computeSignature(img)
-            if (sig != null) latestSig = sig
             val rec = recorder
             if (rec != null && rec.active) {
                 val now = System.nanoTime()
@@ -932,138 +754,6 @@ class OverlayService : Service() {
                 }
             }
             captureHandler?.postDelayed(this, 500)
-        }
-    }
-
-    // ---- deteksi langkah (thread utama)
-
-    private val detectTick = object : Runnable {
-        override fun run() {
-            if (!capturing) return
-            try {
-                val s = latestSig
-                if (s != null) processSignature(s)
-            } catch (e: Exception) {
-                // abaikan
-            }
-            handler.postDelayed(this, CAPTURE_MS)
-        }
-    }
-
-    /** Tanda tangan visual: luminansi SAMPLES x SAMPLES titik di tiap kotak layar. */
-    private fun computeSignature(img: android.media.Image): IntArray? {
-        if (!prefs.hasBoard) return null
-        val plane = img.planes[0]
-        val buf = plane.buffer
-        val rowStride = plane.rowStride
-        val pixStride = plane.pixelStride
-        val cs = prefs.boardSize / 8f
-        val left = prefs.boardLeft
-        val top = prefs.boardTop
-        val out = IntArray(64 * SAMPLES * SAMPLES)
-        var k = 0
-        for (r in 0..7) {
-            for (c in 0..7) {
-                for (j in 0 until SAMPLES) {
-                    for (i in 0 until SAMPLES) {
-                        val x = (left + c * cs + (i + 0.5f) * cs / SAMPLES).toInt()
-                        val y = (top + r * cs + (j + 0.5f) * cs / SAMPLES).toInt()
-                        var lum = 0
-                        if (x >= 0 && y >= 0 && x < img.width && y < img.height) {
-                            val idx = y * rowStride + x * pixStride
-                            val rr = buf.get(idx).toInt() and 0xFF
-                            val gg = buf.get(idx + 1).toInt() and 0xFF
-                            val bb = buf.get(idx + 2).toInt() and 0xFF
-                            lum = (299 * rr + 587 * gg + 114 * bb) / 1000
-                        }
-                        out[k++] = lum
-                    }
-                }
-            }
-        }
-        return out
-    }
-
-    private fun cellToSquare(r: Int, c: Int): Int {
-        return if (prefs.playBlack) r * 8 + (7 - c) else (7 - r) * 8 + c
-    }
-
-    private fun meanDiff(a: IntArray, b: IntArray): Double {
-        var s = 0L
-        for (i in a.indices) s += Math.abs(a[i] - b[i])
-        return s.toDouble() / a.size
-    }
-
-    private fun squareDiffs(a: IntArray, b: IntArray): DoubleArray {
-        val per = SAMPLES * SAMPLES
-        val d = DoubleArray(64)
-        for (r in 0..7) {
-            for (c in 0..7) {
-                val cell = r * 8 + c
-                var s = 0
-                for (i in 0 until per) s += Math.abs(a[cell * per + i] - b[cell * per + i])
-                d[cellToSquare(r, c)] = s.toDouble() / per
-            }
-        }
-        return d
-    }
-
-    private fun processSignature(sig: IntArray) {
-        val base = baseline
-        val prev = lastFrame
-        lastFrame = sig
-        if (base == null) {
-            baseline = sig
-            stableFrames = 0
-            return
-        }
-        if (prev == null || meanDiff(sig, prev) > 2.0) {
-            stableFrames = 0       // masih bergerak / animasi
-            return
-        }
-        stableFrames++
-        if (stableFrames < 2) return
-
-        val d = squareDiffs(base, sig)
-        var maxD = 0.0
-        for (v in d) if (v > maxD) maxD = v
-        // Panah/grid kita sendiri baru berubah. Bila perubahan hanya ada di kotak yang tertutup
-        // panah, ambil baseline baru. Bila ada perubahan di kotak lain (mis. lawan baru melangkah),
-        // jangan ditelan: deteksi langkah dengan mengabaikan kotak di bawah panah.
-        var ignore: BooleanArray? = null
-        if (skipDetect) {
-            var maxOutside = 0.0
-            for (q in 0..63) if (!skipMask[q] && d[q] > maxOutside) maxOutside = d[q]
-            skipDetect = false
-            if (maxOutside < 20.0) {
-                Arrays.fill(skipMask, false)
-                baseline = sig
-                return
-            }
-            ignore = skipMask.copyOf()
-            Arrays.fill(skipMask, false)
-        }
-        if (maxD < 20.0) {
-            baseline = sig         // hanya drift kecil
-            unmatched = 0
-            return
-        }
-        val m = MoveDetector.detect(game.current(), d, 25.0, ignore)
-        if (m >= 0) {
-            val san = game.current().san(m)
-            if (game.play(m)) {
-                baseline = sig
-                unmatched = 0
-                onPositionChanged()
-                tvStatus.text = "Terdeteksi: $san"
-            }
-        } else {
-            unmatched++
-            if (unmatched >= UNMATCHED_LIMIT) {
-                baseline = sig
-                unmatched = 0
-                tvStatus.text = "Perubahan layar tidak cocok dengan langkah legal. Gunakan Undo atau ketuk langkah manual."
-            }
         }
     }
 }
